@@ -1,39 +1,51 @@
-# 立体拍立得 · 代码版
+# 立体拍立得 · 生图深度版
 
 发 1 至 4 张照片，得到一段约 9.68 秒的竖屏短片。相机连续吐出四张相纸，翻到正面后左右回摆，最后错开叠放。**相纸转动时，照片里的主体和背景也会错开移动。**
 
-[下载代码版 Skill](https://github.com/guangyuniu8023-arch/instant-photo-remix/releases/latest/download/instant-photo-remix.zip) · [查看端内执行流程](SKILL.md)
+**用户只发原照，不需要准备深度图。** 宿主 Agent 先把每张原照作为图像输入，调用平台内置的生图模型生成白近黑远的深度图。脚本用深度图决定各处的位移，画面纹理仍取自原照。生图模型不负责生成视频，也不重画成片里的脸。
 
 ## 给 Agent 使用
 
-导入这个仓库或安装包，选择「立体拍立得 · 代码版」，发图即可。已经装过旧版的用户请从原仓库更新或重新导入，技能名仍为 `instant-photo-remix`。无需自己写代码。旧版的参考视频换人流程已移除，当前版本不调用生成模型，也不下载深度模型。
+导入这个版本的技能包，选择「立体拍立得 · 生图深度版」，发图即可。技能名仍为 `instant-photo-remix`。具体调用和验收步骤见 [SKILL.md](SKILL.md)。
+
+宿主必须支持以原照为输入的图生图或图像编辑，能把生图结果作为文件传回沙箱，并能执行包内 Python 脚本。原照会交给宿主的生图服务处理，只有视频渲染在本地离线完成。包内不含模型权重，不需要 Agent 临时写代码。没有生图或文件回传能力时会停止，不会静默改用分割。
 
 - 一张照片会在四张相纸中以略有差别的取景重复出现，不会编造新的动作。想要四个不同瞬间，请按顺序发四张图。
 - 照片区域是 3:4，适合主体轮廓清楚、前后景有层次的竖图。横图会裁去部分两侧画面。
 - 输出为 720 × 1440、H.264 视频和 AAC 原声。默认 60 fps（580 帧），可切换 30 fps（290 帧）。
 
-## 在本地运行
+## 生图和渲染如何衔接
 
-使用已有 Python 3.10+、NumPy、OpenCV、Pillow 9.1+ 和支持 `libx264` 的 FFmpeg 的环境。编码器优先取系统 PATH，也能使用环境中已有的 `imageio_ffmpeg` 本地二进制。运行过程不需要网络、账号、API 密钥或 GPU。
+渲染环境需要 Python 3.10+、NumPy、OpenCV、Pillow 9.1+ 和支持 `libx264` 的 FFmpeg。编码器优先取系统 PATH，也能使用环境中已有的 `imageio_ffmpeg` 本地二进制。渲染不需要 GPU。
 
-在包含 `instant-photo-remix/` 和 `photos/` 的工作区中运行，输出目录须为新目录。以下为 Bash 示例：
+以下是 Agent 在工作区内执行的两次固定命令（Bash 示例）。**单独运行 Python 不会联网调用生图模型。**
+
+1. 脚本根据原照返回 `status: needs_image_generation` 和 `requests`。每个不同的原照路径对应一项任务，包括原照路径、从 1 开始的照片序号、方向校正后的尺寸和生图提示词。此时不创建输出目录。
 
 ```sh
 python3 instant-photo-remix/scripts/render.py --out instant_run_01 --config-json '{"photos":["photos/1.jpg"]}'
 ```
 
+2. Agent 将每项对应的原始附件作为图像输入，使用 `prompt` 调用宿主内置生图模型。每张原照生成一张深度图，复用照片时不重复生图。等结果返回，Agent 将生成的真实文件投放到工作区，按 `photo_indices` 填入 `depth_maps`，不是让用户找文件。
+
+3. Agent 保留原配置和输出目录，再次调用脚本。假设本次生图结果已投放为 `photos/1-depth.png`：
+
 ```sh
-python3 instant-photo-remix/scripts/render.py --out instant_run_02 --config-json '{"photos":["photos/1.jpg","photos/2.jpg","photos/3.jpg","photos/4.jpg"],"fps":30,"strength":0.85}'
+python3 instant-photo-remix/scripts/render.py --out instant_run_01 --config-json '{"photos":["photos/1.jpg"],"depth_maps":["photos/1-depth.png"]}'
 ```
 
-在输出目录中打开 `outputs/final.mp4`。脚本还会回读成片、核对帧数和画幅，生成 `work/qa_keyframes.png` 供验收。主体偏离中心时可传入归一化的 `subjects` 框；参数格式见 [SKILL.md](SKILL.md)。
+深度图须与校正方向后的整张原照对齐，白近黑远、无透明区域，宽高比偏差不超过 1%。接受灰度外观的 PNG、JPEG、WebP 和 16 位灰度 PNG。`null` 表示该项仍待生图，不能跳过。脚本会拒绝明显彩色、近似原照转黑白或缺乏远近差异的结果，但不能保证模型画出的轮廓准确。
+
+4. 脚本成功时返回 `status: success`。Agent 在输出目录私下核对 `work/qa_depth.png`（原照、深度图、红线叠加的深度边缘）和 `work/qa_keyframes.png`（吐片、正反摆、回稳）。若深度错位或反转，只针对问题照片重新生图一次。验收通过只交付 `outputs/final.mp4`。
+
+只有明确选择纯离线双层模式才在第一条命令中加 `--layers-only`，不传 `depth_maps`。该模式跳过生图，使用 GrabCut 和可选粗轮廓分出前后两层，不提供深度对齐图。
 
 ## 视差怎么做的
 
-1. `scripts/parallax.py` 用小图上的颜色与轮廓分割（GrabCut）估计近景。它将轮廓、主体位置和画面高度合成相对深度，预填被遮挡的背景。分割不可靠时改用平滑的连续位移。
-2. `scripts/animation.py` 用衰减正弦驱动翻正后的回摆，同一个角度控制前后景采样、纸面透视、高光和投影。`strength: 0` 可对照只转相纸的效果。
+1. `scripts/parallax.py` 同步裁切原照和生成的深度图，在 426 × 568 照片窗口中按远近划分最多四层，保留层内深度变化，让手捧的花、脸和身后的墙能各自移动。用原图明暗细化边缘，用周边像素延展遮挡处，再从远到近合成。`subjects` 可以调整主体取景，`outlines` 在此模式下只辅助上下留边。
+2. `scripts/animation.py` 用同一纸面角度驱动透视、高光和内景视差。相纸有弹性，内景跟着角度回正，不再额外延迟。每张照片预先略微放大一次，给左右移动留边，摆动时不改变缩放。`strength` 调节内景摆幅和相应留边，设为 `0` 只转相纸。
 3. `scripts/render.py` 将画面逐帧送入本地编码器，封装原声并检查输出。包内 `assets/camera.mp4` 只提供开场 40 帧相机画面和完整音轨，`assets/back.png` 提供相纸背面；两者来自本仓库原版参考片。四张正面、吐片、翻转、回摆与叠放由代码合成。
 
-这是单照片的 2.5D 视觉效果，不是真实三维重建或双目空间视频。发丝、透明物体、复杂背景可能出现轻微拉伸；将 `strength` 调至 `0.55` 可减弱。请确认你有权使用所选照片、素材和音轨。
+这是单照片的 2.5D 视觉效果，不是真实三维重建或双目空间视频。被遮住的背景只能近似补齐，发丝、宠物毛发和建筑交界处可能有重影。遇到这种情况可检查深度图对齐，或将 `strength` 调至 `0.55`。请确认你有权使用所选照片、素材和音轨。
 
 [MIT 许可证](LICENSE)

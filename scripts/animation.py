@@ -54,13 +54,12 @@ if BACK is None or BACK.shape != FRONT.shape:
     raise ValueError('相纸背面资源损坏，请使用完整的技能包。')
 
 
-def texture(photo, yaw, strength, zoom):
+def texture(photo, yaw, turn, zoom):
     reverse = yaw < -90
     slope = math.sin(math.radians(yaw + 180 if reverse else yaw))
     if reverse:
         paper = BACK.copy()
     else:
-        turn = np.clip(slope / math.sin(math.radians(PEAK)), -1, 1).item() * strength
         paper = FRONT.copy()
         paper[WINDOW] = photo.view(turn, zoom)
     if abs(slope) > .001:
@@ -115,6 +114,10 @@ def angle_at(time, start, reveal):
     return PEAK * 1.36 * math.sin(math.pi * elapsed / 5) * math.exp(-.135 * elapsed) * settle
 
 
+def depth_at(yaw):
+    return math.sin(math.radians(max(-PEAK, min(PEAK, yaw)))) / math.sin(math.radians(PEAK))
+
+
 def scene(photos, fps, strength):
     camera = cv.VideoCapture(str(CAMERA))
     repeat = fps // 30
@@ -128,9 +131,11 @@ def scene(photos, fps, strength):
     finally:
         camera.release()
     zooms = [1, 1.09, 1.03, 1.06]
-    shots = [(photos[index % len(photos)], 1 if index < len(photos) else zooms[index]) for index in range(4)]
-    stills = [texture(photo, 0, strength, zoom) for photo, zoom in shots]
-    back = texture(None, -180, strength, 1)
+    framing = photos[0].framing(strength)
+    shots = [(photos[index % len(photos)], framing * (1 if index < len(photos) else zooms[index]))
+             for index in range(4)]
+    stills = [texture(photo, 0, 0, zoom) for photo, zoom in shots]
+    back = texture(None, -180, 0, 1)
     cache_key = None
     for frame in range(40 * repeat, TICKS * repeat):
         time = frame / repeat
@@ -156,14 +161,15 @@ def scene(photos, fps, strength):
             cache_key = key
         canvas = background.copy()
         yaw = angle_at(time, flip, reveal)
+        turn = strength * depth_at(yaw)
         top = sample(lift, time - launch)
         if yaw == -180:
             paper = back
-        elif yaw == 0:
+        elif yaw == 0 and turn == 0:
             paper = stills[index]
         else:
             photo, zoom = shots[index]
-            paper = texture(photo, yaw, strength, zoom)
+            paper = texture(photo, yaw, turn, zoom)
         pose = (360, top + PAPER_HEIGHT / 2, 0)
         draw_print(canvas, paper, project(pose, yaw), clip=1225 + recoil, shadow=.12 if index else .04)
         yield canvas
