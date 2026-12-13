@@ -1,4 +1,4 @@
 interface:
-  display_name: "立体拍立得 · 生图深度版"
-  short_description: "发一至四张原照，先用内置生图模型生成深度图，再用代码合成立体拍立得短片"
-  default_prompt: "用 $instant-photo-remix 为我上传的每张原照调用内置生图模型生成深度图，再用代码合成左右回摆、有立体视差的拍立得四连拍。不要调用视频模型。"
+  display_name: "立体拍立得 · 离线深度版"
+  short_description: "用包内 CPU 模型计算每张原照的远近，离线合成有视差的拍立得四连拍"
+  default_prompt: "用 $instant-photo-remix 把我发的原照一次做成左右回摆的立体拍立得四连拍 MP4，全程使用包内 CPU 深度模型和固定脚本。"

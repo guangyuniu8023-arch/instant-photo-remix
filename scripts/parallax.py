@@ -1,3 +1,6 @@
+import hashlib
+from pathlib import Path
+
 import cv2 as cv
 import numpy as np
 from PIL import Image, ImageOps
@@ -6,46 +9,54 @@ from PIL import Image, ImageOps
 WIDTH, HEIGHT = 426, 568
 ROWS, COLUMNS = np.indices((HEIGHT, WIDTH), dtype=np.float32)
 FAR_SHIFT, NEAR_SHIFT = 20.0, -7.0
+MODEL = Path(__file__).resolve().parents[1] / 'assets' / 'depth-anything-v2-small.onnx'
+MODEL_SHA256 = '9fbdc0ba8a0eeef6642dac9f73dd613096572852f67c6363e39182e7f2230b22'
 
 
-def read_depth(path, photo, original_size, region):
-    width, height = original_size
-    with Image.open(path) as file:
-        if file.format not in ('PNG', 'JPEG', 'WEBP') or getattr(file, 'is_animated', False):
-            raise ValueError('请使用生图工具返回的单张 PNG、JPEG 或 WebP 深度图。')
-        source = ImageOps.exif_transpose(file)
-        if abs(source.width * height / (source.height * width) - 1) > .01:
-            raise ValueError('深度图宽高比不符，请按校正方向后的原图比例重新生成，不能裁切或拉伸。')
-        if 'A' in source.getbands() or 'transparency' in source.info:
-            if source.convert('RGBA').getchannel('A').getextrema()[0] < 255:
-                raise ValueError('深度图不能有透明区域，请生成包含背景的完整灰度图。')
-        if source.mode in ('I', 'I;16', 'I;16B'):
-            maximum = 65535
-        else:
-            if source.mode != 'L':
-                source = source.convert('RGB')
-                preview = np.asarray(source.resize((160, 160), Image.Resampling.BILINEAR))
-                if np.percentile(np.ptp(preview, axis=2), 95) > 12:
-                    raise ValueError('生图结果含明显色彩，请生成白近黑远的中性灰度图。')
-                source = source.convert('L')
-            maximum = 255
-        scale_x, scale_y = source.width / width, source.height / height
-        left, top, right, bottom = region
-        box = (left * scale_x, top * scale_y, min(source.width, right * scale_x), min(source.height, bottom * scale_y))
-        cropped = source.convert('F').resize((WIDTH, HEIGHT), Image.Resampling.BILINEAR, box=box)
-    depth = np.clip(np.asarray(cropped) / maximum, 0, 1)
-    low, high = np.percentile(depth, (1, 99))
-    if high - low < .06:
-        raise ValueError('深度图缺少可用的远近差异，请重新生成。')
-    if np.mean((depth > .05) & (depth < .95)) < .01:
-        raise ValueError('生图结果接近二值抠图，请生成包含中间距离的连续灰度深度图。')
-    gray = np.asarray(photo.convert('L'), dtype=np.float32)
-    if abs(cv.matchTemplate(gray, depth, cv.TM_CCOEFF_NORMED)[0, 0]) > .97:
-        raise ValueError('生图结果近似原照转黑白，请按空间距离而非亮度生成深度。')
-    return depth
+def load_depth_model():
+    if not MODEL.is_file():
+        raise RuntimeError('缺少包内深度模型，请重新导入完整的技能包。')
+    weights = np.fromfile(MODEL, dtype=np.uint8)
+    if hashlib.sha256(weights).hexdigest() != MODEL_SHA256:
+        raise RuntimeError('包内深度模型校验失败，请重新导入完整的技能包。')
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        try:
+            network = cv.dnn.readNetFromONNX(weights)
+        except (AttributeError, cv.error) as error:
+            raise RuntimeError('当前环境无法加载深度模型，需要 OpenCV DNN 4.8.1+ 或 ONNX Runtime CPU。') from error
+
+        def predict(pixels):
+            network.setInput(pixels)
+            return network.forward()
+    else:
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 4
+        session = ort.InferenceSession(str(MODEL), options, providers=['CPUExecutionProvider'])
+
+        def predict(pixels):
+            return session.run(['predicted_depth'], {'pixel_values': pixels})[0]
+
+    return predict
 
 
-def crop_photo(path, subject, outline, depth_path):
+def estimate_depth(photo, predict):
+    image = cv.resize(photo, (420, 560), interpolation=cv.INTER_AREA)
+    rgb = cv.cvtColor(image, cv.COLOR_BGR2RGB).astype(np.float32) / 255
+    rgb -= np.float32([.485, .456, .406])
+    rgb /= np.float32([.229, .224, .225])
+    depth = predict(np.ascontiguousarray(rgb.transpose(2, 0, 1)[None])).squeeze()
+    if depth.shape != (560, 420) or not np.isfinite(depth).all():
+        raise RuntimeError('深度模型输出不完整，已停止渲染。')
+    low, high = np.percentile(depth, [2, 98]).astype(np.float32)
+    if high - low < 1e-5:
+        raise ValueError('无法分辨远近，请换一张前后景清晰的照片。')
+    depth = np.clip((depth - low) / (high - low), 0, 1)
+    return cv.resize(depth, (WIDTH, HEIGHT), interpolation=cv.INTER_LINEAR)
+
+
+def crop_photo(path, subject, outline):
     with Image.open(path) as image:
         image = ImageOps.exif_transpose(image)
         if 'A' in image.getbands() or 'transparency' in image.info:
@@ -67,8 +78,7 @@ def crop_photo(path, subject, outline, depth_path):
     if outline is not None:
         points = np.asarray(outline) * [width, height] - [origin_x, origin_y]
         outline = np.rint(points / [span_x, span_y] * [WIDTH, HEIGHT]).astype(np.int32)
-    depth = read_depth(depth_path, photo, (width, height), region) if depth_path is not None else None
-    return cv.cvtColor(np.asarray(photo), cv.COLOR_RGB2BGR), np.clip(bounds, 0, 1), outline, depth
+    return cv.cvtColor(np.asarray(photo), cv.COLOR_RGB2BGR), np.clip(bounds, 0, 1), outline
 
 
 def subject_seeds(bounds, outline):
@@ -170,19 +180,19 @@ def surfaces(photo, depth, cuts):
 
 
 class PrintPhoto:
-    def __init__(self, path, subject=None, outline=None, depth_path=None):
-        self.image, bounds, outline, depth = crop_photo(path, subject, outline, depth_path)
+    def __init__(self, path, subject, outline, model):
+        self.image, bounds, outline = crop_photo(path, subject, outline)
         self.center_y = (HEIGHT - 1) * .5
         if outline is not None:
             top, bottom = outline[:, 1].min(), outline[:, 1].max()
             anchor = 1.0 if HEIGHT - 32 < bottom < HEIGHT - 1 else .5
             self.center_y = (HEIGHT - 1) * max(0., min(anchor, float(top) / 72))
-        if depth is None:
+        if model is None:
             mask = separate_subject(self.image, bounds, outline)
             depth = np.where(mask, .72, .07 if outline is not None else .40).astype(np.float32)
             cuts = [0, .55, 1.01]
         else:
-            depth = cv.bilateralFilter(depth, 5, .045, 2)
+            depth = cv.bilateralFilter(estimate_depth(self.image, model), 5, .045, 2)
             self.depth_gray = np.rint(depth * 255).astype(np.uint8)
             cuts = [0, .25, .50, .75, 1.01]
         self.layers = list(surfaces(self.image, depth, cuts))

@@ -12,14 +12,6 @@ PACKAGE = Path(__file__).resolve().parents[1]
 VIDEO = Path('outputs/final.mp4')
 PREVIEW = Path('work/qa_keyframes.png')
 ALIGNMENT = Path('work/qa_depth.png')
-DEPTH_PROMPT = (
-    '将唯一输入照片转换为一张用于视差渲染的灰度相对逆深度图（disparity map）。'
-    '保持原图 {width}×{height} 的宽高比、方向、视角、构图和所有轮廓位置。禁止裁切、补边、翻转、变焦、改姿势或增删物体。'
-    '亮度只编码到相机的远近：最近处趋白，远景趋黑，中间按距离连续过渡。不要按原图颜色或光照明暗转黑白。'
-    '按实际遮挡关系区分前伸的手、手持物、脸、躯干、地面和背景。保留发梢、手指、四肢和空隙的准确边界，'
-    '同一表面深度平滑，遮挡交界清晰。不要皮肤纹理、衣服图案、五官描线、阴影、高光、光晕或纯黑白抠图。'
-    '仅输出一张不透明中性灰度图，优先 PNG，不加原图、文字、图例、边框或水印。'
-)
 
 
 def local_path(value):
@@ -36,20 +28,14 @@ def local_path(value):
 
 def parse_config(text):
     config = json.loads(text)
-    if not isinstance(config, dict) or config.keys() - {'photos', 'subjects', 'outlines', 'depth_maps', 'strength', 'fps'}:
-        raise ValueError('配置只支持 photos、subjects、outlines、depth_maps、strength 和 fps。')
+    if not isinstance(config, dict) or config.keys() - {'photos', 'subjects', 'outlines', 'strength', 'fps'}:
+        raise ValueError('配置只支持 photos、subjects、outlines、strength 和 fps。深度由包内模型计算，无需另传深度图。')
     photos = config.get('photos')
     if not isinstance(photos, list) or not 1 <= len(photos) <= 4:
         raise ValueError('photos 需要 1 至 4 个图片路径。')
     paths = [local_path(photo) for photo in photos]
     if not all(path.is_file() for path in paths):
         raise ValueError('找不到照片，请核对投放后的相对路径。')
-    depth_maps = config.get('depth_maps', [None] * len(paths))
-    if not isinstance(depth_maps, list) or len(depth_maps) != len(paths):
-        raise ValueError('depth_maps 与 photos 要一一对应。')
-    depths = [None if item is None else local_path(item) for item in depth_maps]
-    if any(path is not None and not path.is_file() for path in depths):
-        raise ValueError('找不到深度图，请核对投放后的相对路径。')
     subjects = config.get('subjects', [None] * len(paths))
     if not isinstance(subjects, list) or len(subjects) != len(paths):
         raise ValueError('subjects 与 photos 要一一对应。')
@@ -80,32 +66,7 @@ def parse_config(text):
         raise ValueError('fps 只能为 30 或 60。')
     if type(strength) not in (int, float) or not 0 <= strength <= 1.2:
         raise ValueError('strength 应为 0 到 1.2 之间的数字。')
-    return paths, subjects, outlines, depths, fps, strength
-
-
-def depth_requests(paths, depths):
-    from PIL import Image, ImageOps
-
-    requests = []
-    for path in dict.fromkeys(paths):
-        indices = [index for index, photo in enumerate(paths) if photo == path]
-        supplied = {depths[index] for index in indices if depths[index] is not None}
-        if supplied:
-            if len(supplied) != 1:
-                raise ValueError('同一张原照应复用同一张深度图。')
-            depth = supplied.pop()
-            if depth in paths or any(other != path and value == depth for other, value in zip(paths, depths)):
-                raise ValueError('请分别使用各原照对应的生图结果，不能用原照或其他照片的深度图代替。')
-            for index in indices:
-                depths[index] = depth
-            continue
-        with Image.open(path) as image:
-            width, height = ImageOps.exif_transpose(image).size
-        requests.append({'source': path.relative_to(WORKSPACE).as_posix(),
-                         'photo_indices': [index + 1 for index in indices],
-                         'width': width, 'height': height,
-                         'prompt': DEPTH_PROMPT.format(width=width, height=height)})
-    return requests
+    return paths, subjects, outlines, fps, strength
 
 
 def encoder():
@@ -173,30 +134,28 @@ def check_video(video, preview, fps):
 
 
 def render(args):
-    paths, subjects, outlines, depths, fps, strength = parse_config(args.config_json)
+    paths, subjects, outlines, fps, strength = parse_config(args.config_json)
     output = local_path(args.out)
     if output.is_relative_to(PACKAGE) or output.exists():
         raise ValueError('请使用技能包以外、尚不存在的本次输出目录。')
-    if args.layers_only:
-        if any(depths):
-            raise ValueError('纯分层模式不能同时提供深度图。')
-    else:
-        requests = depth_requests(paths, depths)
-        if requests:
-            return {'status': 'needs_image_generation', 'requests': requests,
-                    'next': '由宿主 Agent 逐项调用图生图工具，将所得文件按照片顺序填入 depth_maps 后重跑。'}
     import cv2 as cv
     import numpy as np
-    from parallax import PrintPhoto
+    from parallax import PrintPhoto, load_depth_model
 
     cv.setNumThreads(4)
     executable = encoder()
+    model = None if args.layers_only else load_depth_model()
     photos = []
-    for index, inputs in enumerate(zip(paths, subjects, outlines, depths), start=1):
+    cache = {}
+    for index, (path, subject, outline) in enumerate(zip(paths, subjects, outlines), start=1):
+        key = (path, tuple(subject or []), tuple(map(tuple, outline or [])))
         try:
-            photos.append(PrintPhoto(*inputs))
-        except (ValueError, OSError) as error:
+            if key not in cache:
+                cache[key] = PrintPhoto(path, subject, outline, model)
+            photos.append(cache[key])
+        except (ValueError, OSError, RuntimeError) as error:
             raise ValueError(f'第 {index} 张：{error}') from error
+    del model
     relative = output.relative_to(WORKSPACE)
     qa = {'keyframes_relative_path': (relative / PREVIEW).as_posix()}
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -205,6 +164,13 @@ def render(args):
         (run / VIDEO).parent.mkdir(parents=True)
         (run / PREVIEW).parent.mkdir()
         if not args.layers_only:
+            from PIL import Image
+
+            qa['depth_maps_relative_paths'] = []
+            for index, photo in enumerate(photos, start=1):
+                depth_file = ALIGNMENT.with_name(f'depth_{index:02d}.png')
+                Image.fromarray(photo.depth_gray).save(run / depth_file)
+                qa['depth_maps_relative_paths'].append((relative / depth_file).as_posix())
             sheet = np.vstack([photo.depth_preview() for photo in photos])
             success, encoded = cv.imencode('.png', sheet)
             if not success:
@@ -223,10 +189,10 @@ def render(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='为宿主生成图生图任务，收到深度图后在本地渲染拍立得四连拍。')
+    parser = argparse.ArgumentParser(description='用包内 CPU 深度模型和原照渲染拍立得四连拍。')
     parser.add_argument('--out', required=True)
     parser.add_argument('--config-json', required=True)
-    parser.add_argument('--layers-only', action='store_true', help='仅显式选择纯代码双层视差时使用，跳过生图。')
+    parser.add_argument('--layers-only', action='store_true', help='仅显式选择双层视差时使用，跳过深度模型。')
     args = parser.parse_args()
     try:
         report = render(args)
