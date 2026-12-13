@@ -1,0 +1,4 @@
+interface:
+  display_name: "立体拍立得 · 只换主体"
+  short_description: "发一张主体照，保留拍立得旋转、连续吐片、四张相纸翻转叠放和原声"
+  default_prompt: "用 $instant-photo-remix 把四张相纸里的主体换成我上传的主体，直接从拍立得相机开始，其他一切和原声保持不变。"
